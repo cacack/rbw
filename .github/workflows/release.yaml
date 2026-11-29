@@ -1,0 +1,131 @@
+name: release
+
+# Builds prebuilt rbw and rbw-agent binaries for macOS and Linux.
+#
+# Pushing a tag builds every target, publishes a GitHub release with the
+# tarballs and a SHA256SUMS file, and records a build provenance
+# attestation for each file. Running the workflow by hand from the Actions
+# tab builds everything but publishes nothing, as a dry run.
+#
+# Verify a download with:
+#   sha256sum -c --ignore-missing SHA256SUMS
+#   gh attestation verify rbw-<tag>-<target>.tar.gz --repo <owner>/rbw
+
+on:
+  push:
+    tags: ["*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: cargo install cargo-deny --locked
+      # refuse to ship a build whose lockfile has unignored advisories
+      - run: cargo deny check advisories bans licenses sources
+
+  build:
+    needs: audit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            native: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            native: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            native: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            native: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: install musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18
+          echo "TARGET_CC=clang-18" >> "$GITHUB_ENV"
+          echo "TARGET_AR=llvm-ar-18" >> "$GITHUB_ENV"
+      - name: build
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin rbw --bin rbw-agent
+      - name: smoke test
+        if: matrix.native
+        run: |
+          ./target/${{ matrix.target }}/release/rbw --version
+          ./target/${{ matrix.target }}/release/rbw-agent --help > /dev/null
+      - name: package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="dev-${GITHUB_SHA::7}"
+          fi
+          name="rbw-${version}-${TARGET}"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/rbw" "target/$TARGET/release/rbw-agent" "dist/$name/"
+          cp LICENSE README.md CHANGELOG.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rbw-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: rbw-*
+          merge-multiple: true
+      - name: checksums
+        working-directory: dist
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+      - name: publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "rbw $GITHUB_REF_NAME" \
+            --notes "Prebuilt rbw and rbw-agent. Check downloads against SHA256SUMS, or run: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
